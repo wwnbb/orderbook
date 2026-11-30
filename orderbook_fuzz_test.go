@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"slices"
 	"sort"
 	"testing"
 )
@@ -22,7 +23,7 @@ func defaultPriceFloat64(i int64) float64 {
 }
 
 // refBook is a plain map model of OrderBook semantics used to cross-check
-// the B+ tree implementation.
+// the ring-buffer implementation.
 type refBook struct {
 	maxDepth int
 	bids     map[int64]float64
@@ -158,72 +159,55 @@ func (r *refBook) snapshot(asks, bids []Order) {
 	r.trim()
 }
 
-// checkTree verifies B+ tree invariants of one side and returns its leaf keys
-// in ascending order.
-func checkTree(t *testing.T, root *bnode) []int64 {
+// checkSide verifies that one side's levels are sorted by strictly ascending
+// key with positive quantities, and returns its prices in ascending order.
+func checkSide(t *testing.T, s *side, isBid bool) []int64 {
 	t.Helper()
-	var keys []int64
-	var walk func(n *bnode, lo, hi int64, depth int) int
-	walk = func(n *bnode, lo, hi int64, depth int) int {
-		for i, p := range n.prices {
-			if p < lo || p >= hi {
-				t.Fatalf("key %d outside separator range [%d,%d)", p, lo, hi)
-			}
-			if i > 0 && n.prices[i-1] >= p {
-				t.Fatalf("keys not strictly ascending in node: %v", n.prices)
-			}
-		}
-		if n.isLeaf {
-			if len(n.levels) != len(n.prices) {
-				t.Fatalf("leaf has %d prices but %d levels", len(n.prices), len(n.levels))
-			}
-			for i, l := range n.levels {
-				if l.price != n.prices[i] {
-					t.Fatalf("leaf level price %d != key %d", l.price, n.prices[i])
-				}
-			}
-			keys = append(keys, n.prices...)
-			return depth
-		}
-		if len(n.children) != len(n.prices)+1 {
-			t.Fatalf("internal node has %d keys and %d children", len(n.prices), len(n.children))
-		}
-		leafDepth := -1
-		for i, c := range n.children {
-			clo, chi := lo, hi
-			if i > 0 {
-				clo = n.prices[i-1]
-			}
-			if i < len(n.prices) {
-				chi = n.prices[i]
-			}
-			d := walk(c, clo, chi, depth+1)
-			if leafDepth >= 0 && d != leafDepth {
-				t.Fatalf("leaves at different depths")
-			}
-			leafDepth = d
-		}
-		return leafDepth
+	if len(s.buf) != 0 && len(s.buf)&(len(s.buf)-1) != 0 {
+		t.Fatalf("ring buffer length %d is not a power of two", len(s.buf))
 	}
-	walk(root, -1<<62, 1<<62, 0)
-	return keys
+	if s.n < 0 || s.n > len(s.buf) {
+		t.Fatalf("%d levels in a ring of %d", s.n, len(s.buf))
+	}
+	if s.n > 0 && (s.head < 0 || s.head >= len(s.buf)) {
+		t.Fatalf("head %d outside the ring of %d", s.head, len(s.buf))
+	}
+	prices := make([]int64, 0, s.n)
+	for i := 0; i < s.n; i++ {
+		l := s.at(i)
+		if i > 0 && s.at(i-1).key >= l.key {
+			t.Fatalf("keys not strictly ascending at %d: %d then %d", i, s.at(i-1).key, l.key)
+		}
+		if l.quantity <= 0 {
+			t.Fatalf("level %d has quantity %v", l.key, l.quantity)
+		}
+		if isBid {
+			prices = append(prices, l.key)
+		} else {
+			prices = append(prices, -l.key)
+		}
+	}
+	if !isBid {
+		slices.Reverse(prices)
+	}
+	return prices
 }
 
 func checkAgainstRef(t *testing.T, ob *OrderBook, ref *refBook, step int) {
 	t.Helper()
-	bidKeys := checkTree(t, ob.bids)
-	askKeys := checkTree(t, ob.asks)
+	bidKeys := checkSide(t, &ob.bids, true)
+	askKeys := checkSide(t, &ob.asks, false)
 
 	wantBids := sortedKeys(ref.bids, false)
 	wantAsks := sortedKeys(ref.asks, false)
 	if fmt.Sprint(bidKeys) != fmt.Sprint(wantBids) {
-		t.Fatalf("step %d: bid tree keys\n got %v\nwant %v", step, bidKeys, wantBids)
+		t.Fatalf("step %d: bid levels\n got %v\nwant %v", step, bidKeys, wantBids)
 	}
 	if fmt.Sprint(askKeys) != fmt.Sprint(wantAsks) {
-		t.Fatalf("step %d: ask tree keys\n got %v\nwant %v", step, askKeys, wantAsks)
+		t.Fatalf("step %d: ask levels\n got %v\nwant %v", step, askKeys, wantAsks)
 	}
 
-	// The linked list and depth counters must agree with the tree.
+	// GetDepth and the side lengths must agree with the levels.
 	asks, bids := ob.GetDepth(len(wantBids) + len(wantAsks) + 10)
 	if len(bids) != len(wantBids) || len(asks) != len(wantAsks) {
 		t.Fatalf("step %d: GetDepth returned %d bids/%d asks, want %d/%d",
@@ -241,9 +225,9 @@ func checkAgainstRef(t *testing.T, ob *OrderBook, ref *refBook, step int) {
 			t.Fatalf("step %d: ask %d = %v, want %d:%v", step, i, o, p, ref.asks[p])
 		}
 	}
-	if ob.bidDepth != len(wantBids) || ob.askDepth != len(wantAsks) {
-		t.Fatalf("step %d: depth counters %d/%d, want %d/%d",
-			step, ob.bidDepth, ob.askDepth, len(wantBids), len(wantAsks))
+	if ob.bids.len() != len(wantBids) || ob.asks.len() != len(wantAsks) {
+		t.Fatalf("step %d: side lengths %d/%d, want %d/%d",
+			step, ob.bids.len(), ob.asks.len(), len(wantBids), len(wantAsks))
 	}
 }
 
@@ -371,8 +355,8 @@ func TestSnapshotRemovesLevelsMissingFromSnapshot(t *testing.T) {
 	if bid >= ask {
 		t.Fatalf("book crossed: bid %v >= ask %v", bid, ask)
 	}
-	if ob.bidDepth != 4 || ob.askDepth != 3 {
-		t.Fatalf("depth counters %d/%d, want 4/3", ob.bidDepth, ob.askDepth)
+	if ob.bids.len() != 4 || ob.asks.len() != 3 {
+		t.Fatalf("side lengths %d/%d, want 4/3", ob.bids.len(), ob.asks.len())
 	}
 }
 
@@ -448,6 +432,50 @@ func TestResyncStreamNoStaleLevels(t *testing.T) {
 			}
 			if len(gotAsks) > 0 && len(gotBids) > 0 && gotBids[0].Price >= gotAsks[0].Price {
 				t.Fatalf("seed %d step %d: crossed, bid %v >= ask %v", seed, step, gotBids[0].Price, gotAsks[0].Price)
+			}
+		}
+	}
+}
+
+// TestSideAgainstMap drives one side with random sets, removals and trims,
+// which exercise both shift directions and the wrap of the ring, and compares
+// it with a map after every step.
+func TestSideAgainstMap(t *testing.T) {
+	for seed := int64(1); seed <= 20; seed++ {
+		rng := rand.New(rand.NewSource(seed))
+		var s side
+		ref := map[int64]float64{}
+		maxDepth := []int{0, 1, 7, 64}[seed%4]
+		for step := 0; step < 5000; step++ {
+			k := int64(rng.Intn(200))
+			switch r := rng.Intn(10); {
+			case r < 5:
+				q := float64(1 + rng.Intn(9))
+				s.set(k, q)
+				ref[k] = q
+			case r < 9:
+				s.remove(k)
+				delete(ref, k)
+			default:
+				s.trim(maxDepth)
+				if keys := sortedKeys(ref, false); maxDepth > 0 && len(keys) > maxDepth {
+					for _, dk := range keys[:len(keys)-maxDepth] {
+						delete(ref, dk)
+					}
+				}
+			}
+			want := sortedKeys(ref, false)
+			got := checkSide(t, &s, true)
+			if fmt.Sprint(got) != fmt.Sprint(want) {
+				t.Fatalf("seed %d step %d: keys\n got %v\nwant %v", seed, step, got, want)
+			}
+			for j := 0; j < s.n; j++ {
+				if l := s.at(j); l.quantity != ref[l.key] {
+					t.Fatalf("seed %d step %d: key %d quantity %v, want %v", seed, step, l.key, l.quantity, ref[l.key])
+				}
+			}
+			if cap(s.buf) > 4*200+64 {
+				t.Fatalf("seed %d step %d: buffer grew to %d", seed, step, cap(s.buf))
 			}
 		}
 	}

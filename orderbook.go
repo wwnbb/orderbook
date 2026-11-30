@@ -1,17 +1,23 @@
+// Package orderbook keeps the bid and ask levels of one market, best price
+// first, for depth reads and incremental updates.
+//
+// Prices are held in integer units of 10^-decimals: a price the book's scale
+// cannot hold exactly is refused with ErrPriceNotRepresentable. A quantity is
+// either zero, which removes the level, or positive and finite: any other
+// quantity (negative, NaN or ±Inf) is refused with ErrInvalidQuantity and
+// leaves the book unchanged. v0.1.1 stored such a quantity and returned nil;
+// CHANGELOG.md lists that change and the two edge cases where v0.1.1 had a bug.
 package orderbook
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"math"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 )
-
-// Степень B-дерева (минимальное количество ключей в узле = btreeDegree-1)
-const btreeDegree = 32
 
 // DefaultPriceDecimals is the price scale of NewOrderBook: 1e-8.
 const DefaultPriceDecimals = 8
@@ -22,27 +28,228 @@ const MaxPriceDecimals = 18
 // ErrPriceNotRepresentable is returned for a price the book's scale cannot hold exactly.
 var ErrPriceNotRepresentable = errors.New("orderbook: price not representable at the book's scale")
 
+// ErrInvalidQuantity is returned for a quantity that is negative, NaN or ±Inf.
+var ErrInvalidQuantity = errors.New("orderbook: invalid quantity")
+
 type Order struct {
 	Price     float64
 	Quantity  float64
 	Timestamp int64
 }
 
-type priceLevel struct {
-	price    int64 // Internal representation in int64
+// level is one price level of a side. key is the price in units of
+// 10^-decimals, negated on the ask side, so that on both sides a larger key is
+// a better price.
+type level struct {
+	key      int64
 	quantity float64
-	next     *priceLevel
-	prev     *priceLevel
 }
 
-type bnode struct {
-	prices   []int64 // Internal representation in int64
-	levels   []*priceLevel
-	children []*bnode
-	next     *bnode
-	prev     *bnode
-	parent   *bnode
-	isLeaf   bool
+// side holds the levels of one side sorted by ascending key: the worst price
+// first, the best price last.
+//
+// The levels are a window of the ring buffer buf: level j, counting from the
+// worst, is buf[(head+j)&(len(buf)-1)], where len(buf) is a power of two.
+// Trimming the worst levels only moves head, and an insert or a removal moves
+// the shorter run of levels next to its price, so an update never copies the
+// whole side and nothing ever compacts it.
+type side struct {
+	buf  []level
+	head int // buf index of the worst level
+	n    int // number of levels
+}
+
+// mask is the ring's wrap mask: len(buf) is a power of two.
+func (s *side) mask() int { return len(s.buf) - 1 }
+
+func (s *side) len() int { return s.n }
+
+// at returns the level at index j, 0 <= j < n, counting from the worst price.
+func (s *side) at(j int) *level { return &s.buf[(s.head+j)&s.mask()] }
+
+// grow makes room for at least need levels, moving the levels to the start of
+// a larger buffer.
+func (s *side) grow(need int) {
+	size := 128
+	if len(s.buf) > 0 {
+		size = 2 * len(s.buf)
+	}
+	for size < need {
+		size *= 2
+	}
+	buf := make([]level, size)
+	for j := range s.n {
+		buf[j] = *s.at(j)
+	}
+	s.buf, s.head = buf, 0
+}
+
+// search returns the index of the first level whose key is >= key and whether
+// that level has exactly this key.
+func (s *side) search(key int64) (int, bool) {
+	m := s.mask()
+	lo, hi := 0, s.n
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if s.buf[(s.head+mid)&m].key < key {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo, lo < s.n && s.buf[(s.head+lo)&m].key == key
+}
+
+// find returns a copy of the level at key, or nil. It is a copy because any
+// later change may move the levels within buf.
+func (s *side) find(key int64) *level {
+	if i, ok := s.search(key); ok {
+		l := *s.at(i)
+		return &l
+	}
+	return nil
+}
+
+// set stores quantity at key, inserting the level if it is new.
+func (s *side) set(key int64, quantity float64) {
+	i, ok := s.search(key)
+	if ok {
+		s.at(i).quantity = quantity
+		return
+	}
+	if s.n == len(s.buf) {
+		s.grow(s.n + 1)
+	}
+	m := s.mask()
+	if i <= s.n-i {
+		// The levels before the new one are the shorter run: move them one
+		// place towards the free slot before the window.
+		s.moveDown(0, i)
+		s.head = (s.head - 1) & m
+	} else {
+		s.moveUp(i, s.n-i)
+	}
+	s.buf[(s.head+i)&m] = level{key: key, quantity: quantity}
+	s.n++
+}
+
+// remove deletes the level at key, if there is one.
+func (s *side) remove(key int64) {
+	i, ok := s.search(key)
+	if !ok {
+		return
+	}
+	if i < s.n-i {
+		// The levels before the removed one are the shorter run: move them one
+		// place towards the best prices, over the removed level.
+		s.moveUp(0, i)
+		s.head = (s.head + 1) & s.mask()
+	} else {
+		s.moveDown(i+1, s.n-i-1)
+	}
+	s.n--
+}
+
+// moveDown moves the count levels at indexes [from, from+count) one place
+// towards the worst prices, to [from-1, from+count-1). The level at from-1
+// holds either the free slot before the window or the level being removed, so
+// no level worth keeping is overwritten.
+func (s *side) moveDown(from, count int) {
+	capb, m := len(s.buf), s.mask()
+	for done := 0; done < count; {
+		p := (s.head + from + done) & m // buf index of the run's first level
+		c := min(count-done, capb-p)    // levels up to the end of buf
+		if p == 0 {
+			// The run starts at buf[0], so its levels move to buf[m] and
+			// buf[0:], the level at buf[0] going last.
+			last := s.buf[0]
+			copy(s.buf[0:c-1], s.buf[1:c])
+			s.buf[m] = last
+		} else {
+			copy(s.buf[p-1:p-1+c], s.buf[p:p+c])
+		}
+		done += c
+	}
+}
+
+// moveUp moves the count levels at indexes [from, from+count) one place
+// towards the best prices, to [from+1, from+count+1). The level at
+// from+count holds either the free slot after the window or the level being
+// removed, so no level worth keeping is overwritten.
+func (s *side) moveUp(from, count int) {
+	if count == 0 {
+		return
+	}
+	capb, m := len(s.buf), s.mask()
+	p := (s.head + from) & m // buf index of the run's first level
+	c := min(count, capb-p)  // levels up to the end of buf
+	if rest := count - c; rest > 0 {
+		// The run wraps: its tail at buf[0:rest] moves first, so that its
+		// levels still move from the highest one down.
+		copy(s.buf[1:1+rest], s.buf[0:rest])
+	}
+	if p+c < capb {
+		copy(s.buf[p+1:p+1+c], s.buf[p:p+c])
+		return
+	}
+	// The run ends at buf[m], so its last level moves to buf[0], past the
+	// wrapped tail already moved above.
+	last := s.buf[m]
+	copy(s.buf[p+1:capb], s.buf[p:m])
+	s.buf[0] = last
+}
+
+// best returns the best level, or nil when the side is empty.
+func (s *side) best() *level {
+	if s.n == 0 {
+		return nil
+	}
+	return s.at(s.n - 1)
+}
+
+// popBest removes the best level.
+func (s *side) popBest() {
+	if s.n > 0 {
+		s.n--
+	}
+}
+
+// trim keeps the maxDepth best levels; maxDepth <= 0 means no limit.
+func (s *side) trim(maxDepth int) {
+	if maxDepth > 0 && s.n > maxDepth {
+		s.head = (s.head + s.n - maxDepth) & s.mask()
+		s.n = maxDepth
+	}
+}
+
+// replaceFrom drops every level with key >= from and appends snap, which must
+// be sorted by ascending key, with unique keys all >= from.
+func (s *side) replaceFrom(from int64, snap []level) {
+	i, _ := s.search(from)
+	s.n = i
+	s.append(snap)
+}
+
+// append adds levels that are sorted by key and above every level of the side.
+func (s *side) append(levels []level) {
+	if len(levels) == 0 {
+		return
+	}
+	if s.n+len(levels) > len(s.buf) {
+		s.grow(s.n + len(levels))
+	}
+	capb, m := len(s.buf), s.mask()
+	p := (s.head + s.n) & m
+	c := min(len(levels), capb-p)
+	copy(s.buf[p:p+c], levels[:c])
+	if c < len(levels) {
+		copy(s.buf, levels[c:])
+	}
+	s.n += len(levels)
+}
+
+func (s *side) clear() {
+	s.n, s.head = 0, 0
 }
 
 type OrderBook struct {
@@ -50,21 +257,15 @@ type OrderBook struct {
 	decimals int     // prices are held in units of 10^-decimals
 	scale    float64 // 10^decimals
 
-	mu       sync.RWMutex
-	bids     *bnode
-	asks     *bnode
-	bidHead  *priceLevel // highest bid (best bid)
-	askHead  *priceLevel // lowest ask (best ask)
-	bidTail  *priceLevel // lowest bid (worst bid)
-	askTail  *priceLevel // highest ask (worst ask)
-	bidDepth int         // current number of bid levels
-	askDepth int         // current number of ask levels
-	version  uint64
+	mu      sync.RWMutex
+	bids    side // key = price
+	asks    side // key = -price
+	version uint64
 
-	// HFT optimization: reusable buffer for removal operations to avoid allocations
-	removalBuffer []int64
-	// sorted non-zero prices of the snapshot side being applied
-	snapshotPrices []int64
+	// snapBuf holds the sorted levels of the snapshot side being applied. It
+	// is allocated by the first snapshot, so a book fed by deltas only does
+	// not pay for it.
+	snapBuf []level
 }
 
 // NewOrderBookWithDecimals returns a book whose prices are held in units of 10^-decimals.
@@ -73,14 +274,19 @@ func NewOrderBookWithDecimals(maxDepth, decimals int) (*OrderBook, error) {
 	if decimals < 0 || decimals > MaxPriceDecimals {
 		return nil, fmt.Errorf("orderbook: price decimals %d outside 0..%d", decimals, MaxPriceDecimals)
 	}
+	// The ring buffer holds twice the depth rounded up to a power of two: room
+	// for a full book plus a burst of inserts, so an ordinary delta does not
+	// grow it.
+	size := 128
+	for maxDepth > 0 && size < 2*min(maxDepth, 1<<16)+2 {
+		size *= 2
+	}
 	return &OrderBook{
-		maxDepth:       maxDepth,
-		decimals:       decimals,
-		scale:          math.Pow10(decimals),
-		bids:           &bnode{isLeaf: true},
-		asks:           &bnode{isLeaf: true},
-		removalBuffer:  make([]int64, 0, 128), // Pre-allocate buffer for HFT optimization
-		snapshotPrices: make([]int64, 0, 128),
+		maxDepth: maxDepth,
+		decimals: decimals,
+		scale:    math.Pow10(decimals),
+		bids:     side{buf: make([]level, size)},
+		asks:     side{buf: make([]level, size)},
 	}, nil
 }
 
@@ -90,15 +296,18 @@ func NewOrderBook(maxDepth int) *OrderBook {
 	return ob
 }
 
-// toInt64 конвертирует float64 цену в int64 для внутреннего хранения
+// toInt64 converts a price to the book's integer units.
 func (ob *OrderBook) toInt64(f float64) int64 {
 	return int64(math.Round(f * ob.scale))
 }
 
-// toFloat64 конвертирует int64 цену обратно в float64 для публичного API
+// toFloat64 converts the book's integer units back to a price.
 func (ob *OrderBook) toFloat64(i int64) float64 {
 	return float64(i) / ob.scale
 }
+
+func (ob *OrderBook) bidKey(price float64) int64 { return ob.toInt64(price) }
+func (ob *OrderBook) askKey(price float64) int64 { return -ob.toInt64(price) }
 
 // checkPrice reports whether f is held exactly at the book's scale: the
 // quantization error must be within float64's own resolution of f*scale, and
@@ -115,17 +324,31 @@ func (ob *OrderBook) checkPrice(f float64) error {
 	return nil
 }
 
-// checkPrices returns the first price of asks or bids that the book's scale
-// cannot hold, including levels with zero quantity.
-func (ob *OrderBook) checkPrices(asks, bids []Order) error {
-	for _, order := range asks {
-		if err := ob.checkPrice(order.Price); err != nil {
-			return err
+// checkQuantity accepts zero (a removal) and positive finite quantities.
+func checkQuantity(q float64) error {
+	if !(q >= 0) || math.IsInf(q, 0) {
+		return fmt.Errorf("%w: %v", ErrInvalidQuantity, q)
+	}
+	return nil
+}
+
+// checkOrders returns the first price of asks or bids that the book's scale
+// cannot hold, including levels with zero quantity, and only then the first
+// invalid quantity: a bad price takes precedence over a bad quantity, as
+// v0.1.1 checked prices alone.
+func (ob *OrderBook) checkOrders(asks, bids []Order) error {
+	for _, orders := range [2][]Order{asks, bids} {
+		for _, order := range orders {
+			if err := ob.checkPrice(order.Price); err != nil {
+				return err
+			}
 		}
 	}
-	for _, order := range bids {
-		if err := ob.checkPrice(order.Price); err != nil {
-			return err
+	for _, orders := range [2][]Order{asks, bids} {
+		for _, order := range orders {
+			if err := checkQuantity(order.Quantity); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -136,362 +359,153 @@ func (ob *OrderBook) PriceDecimals() int {
 	return ob.decimals
 }
 
-func (ob *OrderBook) rebuildHeads() {
-	ob.bidHead = ob.findHighestBid(ob.bids)
-	ob.askHead = ob.findLowestAsk(ob.asks)
-	ob.bidTail = ob.findLowestBid(ob.bids)
-	ob.askTail = ob.findHighestAsk(ob.asks)
-	ob.bidDepth = ob.countLevelsFromHead(ob.bidHead, true)
-	ob.askDepth = ob.countLevelsFromHead(ob.askHead, false)
-}
-
-func (ob *OrderBook) findHighestBid(n *bnode) *priceLevel {
-	if n == nil {
-		return nil
-	}
-	for !n.isLeaf {
-		if len(n.children) == 0 {
-			return nil
-		}
-		n = n.children[len(n.children)-1]
-	}
-	if len(n.levels) == 0 {
-		return nil
-	}
-	return n.levels[len(n.levels)-1]
-}
-
-func (ob *OrderBook) findLowestAsk(n *bnode) *priceLevel {
-	if n == nil {
-		return nil
-	}
-	for !n.isLeaf {
-		if len(n.children) == 0 {
-			return nil
-		}
-		n = n.children[0]
-	}
-	if len(n.levels) == 0 {
-		return nil
-	}
-	return n.levels[0]
-}
-
-func (ob *OrderBook) findLowestBid(n *bnode) *priceLevel {
-	if n == nil {
-		return nil
-	}
-	for !n.isLeaf {
-		if len(n.children) == 0 {
-			return nil
-		}
-		n = n.children[0]
-	}
-	if len(n.levels) == 0 {
-		return nil
-	}
-	return n.levels[0]
-}
-
-func (ob *OrderBook) findHighestAsk(n *bnode) *priceLevel {
-	if n == nil {
-		return nil
-	}
-	for !n.isLeaf {
-		if len(n.children) == 0 {
-			return nil
-		}
-		n = n.children[len(n.children)-1]
-	}
-	if len(n.levels) == 0 {
-		return nil
-	}
-	return n.levels[len(n.levels)-1]
-}
-
-// countLevelsFromHead counts levels starting from head using linked list
-// isBid: true for bids (walk prev), false for asks (walk next)
-func (ob *OrderBook) countLevelsFromHead(head *priceLevel, isBid bool) int {
-	if head == nil {
-		return 0
-	}
-	count := 1
-	curr := head
-	if isBid {
-		for curr.prev != nil {
-			count++
-			curr = curr.prev
-		}
-	} else {
-		for curr.next != nil {
-			count++
-			curr = curr.next
-		}
-	}
-	return count
-}
-
-// countLevels подсчитывает количество уровней в дереве
-func (ob *OrderBook) countLevels(n *bnode) int {
-	if n == nil {
-		return 0
-	}
-	count := 0
-	for !n.isLeaf {
-		if len(n.children) == 0 {
-			return 0
-		}
-		n = n.children[0]
-	}
-	// Проходим по всем листьям через связный список
-	for n != nil {
-		count += len(n.levels)
-		n = n.next
-	}
-	return count
-}
-
-func (ob *OrderBook) trimToMaxDepth() {
-	if ob.maxDepth <= 0 {
-		return
-	}
-
-	// Optimized: O(1) check + O(log N) removal instead of O(N) traversal
-	// Remove worst bids (lowest prices) if depth exceeds limit
-	for ob.bidDepth > ob.maxDepth && ob.bidTail != nil {
-		toRemove := ob.bidTail.price
-		ob.removeFromTree(ob.bids, toRemove, true)
-		ob.bidHead = ob.findHighestBid(ob.bids)
-		ob.bidTail = ob.findLowestBid(ob.bids)
-		ob.bidDepth--
-		if ob.bidDepth < 0 {
-			ob.bidDepth = 0
-		}
-	}
-
-	// Remove worst asks (highest prices) if depth exceeds limit
-	for ob.askDepth > ob.maxDepth && ob.askTail != nil {
-		toRemove := ob.askTail.price
-		ob.removeFromTree(ob.asks, toRemove, false)
-		ob.askHead = ob.findLowestAsk(ob.asks)
-		ob.askTail = ob.findHighestAsk(ob.asks)
-		ob.askDepth--
-		if ob.askDepth < 0 {
-			ob.askDepth = 0
-		}
-	}
-}
-
 // UpdateSnapshot replaces the price levels covered by the snapshot. It returns
 // ErrPriceNotRepresentable (wrapped) and leaves the book unchanged when a
-// price is finer than the book's scale or price*10^decimals reaches 2^53.
+// price is finer than the book's scale or price*10^decimals reaches 2^53,
+// and ErrInvalidQuantity (wrapped) when a quantity is negative, NaN or
+// ±Inf. A bad price is reported before a bad quantity.
 func (ob *OrderBook) UpdateSnapshot(asks, bids []Order) error {
 	ob.mu.Lock()
 	defer ob.mu.Unlock()
 
-	if err := ob.checkPrices(asks, bids); err != nil {
+	if err := ob.checkOrders(asks, bids); err != nil {
 		return err
 	}
 
 	// A depth-limited snapshot is authoritative from the touch down to its
 	// last level: levels in that range missing from the snapshot no longer
 	// exist and are removed. Levels beyond the snapshot's range are kept.
+	ob.applySnapshotSide(&ob.bids, bids, ob.bidKey)
+	ob.applySnapshotSide(&ob.asks, asks, ob.askKey)
 
-	// Bids processing
-	if len(bids) > 0 {
-		lowestBidInt, highestBidInt := ob.loadSnapshotPrices(bids)
-
-		// HFT optimization: reuse buffer instead of allocation
-		ob.removalBuffer = ob.removalBuffer[:0]
-		curr := ob.bidHead
-		for curr != nil && curr.price >= lowestBidInt {
-			if curr.price > highestBidInt || !ob.inSnapshot(curr.price) {
-				ob.removalBuffer = append(ob.removalBuffer, curr.price)
-			}
-			curr = curr.prev
-		}
-		for _, p := range ob.removalBuffer {
-			ob.removeFromTree(ob.bids, p, true)
-		}
-
-		for _, order := range bids {
-			if order.Quantity > 0 {
-				priceInt := ob.toInt64(order.Price)
-				level := ob.findBid(priceInt)
-				if level != nil {
-					level.quantity = order.Quantity
-				} else {
-					ob.insertBid(order.Price, order.Quantity)
-				}
-			}
+	// A crossed snapshot keeps its asks and drops the bids at or above the
+	// best ask.
+	if ask := ob.asks.best(); ask != nil {
+		for bid := ob.bids.best(); bid != nil && bid.key >= -ask.key; bid = ob.bids.best() {
+			ob.bids.popBest()
 		}
 	}
 
-	// Asks processing
-	if len(asks) > 0 {
-		lowestAskInt, highestAskInt := ob.loadSnapshotPrices(asks)
-
-		// HFT optimization: reuse buffer instead of allocation
-		ob.removalBuffer = ob.removalBuffer[:0]
-		curr := ob.askHead
-		for curr != nil && curr.price <= highestAskInt {
-			if curr.price < lowestAskInt || !ob.inSnapshot(curr.price) {
-				ob.removalBuffer = append(ob.removalBuffer, curr.price)
-			}
-			curr = curr.next
-		}
-		for _, p := range ob.removalBuffer {
-			ob.removeFromTree(ob.asks, p, false)
-		}
-
-		for _, order := range asks {
-			if order.Quantity > 0 {
-				priceInt := ob.toInt64(order.Price)
-				level := ob.findAsk(priceInt)
-				if level != nil {
-					level.quantity = order.Quantity
-				} else {
-					ob.insertAsk(order.Price, order.Quantity)
-				}
-			}
-		}
-	}
-
-	ob.rebuildHeads()
-
-	// Исправление пересечений bid >= ask (symmetric fix for both sides)
-	// Iterate until collision is resolved or one side is empty
-	for ob.bidHead != nil && ob.askHead != nil && ob.bidHead.price >= ob.askHead.price {
-		// Remove bids >= lowest ask
-		// HFT optimization: reuse buffer instead of allocation
-		ob.removalBuffer = ob.removalBuffer[:0]
-		curr := ob.bidHead
-		for curr != nil && curr.price >= ob.askHead.price {
-			ob.removalBuffer = append(ob.removalBuffer, curr.price)
-			curr = curr.prev
-		}
-		for _, p := range ob.removalBuffer {
-			ob.removeFromTree(ob.bids, p, true)
-		}
-		ob.bidHead = ob.findHighestBid(ob.bids)
-
-		// Also remove asks <= highest bid (symmetric fix)
-		if ob.bidHead != nil && ob.askHead != nil && ob.bidHead.price >= ob.askHead.price {
-			// HFT optimization: reuse buffer instead of allocation
-			ob.removalBuffer = ob.removalBuffer[:0]
-			curr = ob.askHead
-			for curr != nil && curr.price <= ob.bidHead.price {
-				ob.removalBuffer = append(ob.removalBuffer, curr.price)
-				curr = curr.next
-			}
-			for _, p := range ob.removalBuffer {
-				ob.removeFromTree(ob.asks, p, false)
-			}
-			ob.askHead = ob.findLowestAsk(ob.asks)
-		}
-	}
-
-	ob.trimToMaxDepth()
-	// ob.validateAndPanic(asks, bids)
+	ob.bids.trim(ob.maxDepth)
+	ob.asks.trim(ob.maxDepth)
 	atomic.AddUint64(&ob.version, 1)
 	return nil
 }
 
-// loadSnapshotPrices stores the sorted prices of the non-zero snapshot levels
-// in ob.snapshotPrices and returns the price range covered by the snapshot.
-func (ob *OrderBook) loadSnapshotPrices(orders []Order) (lowest, highest int64) {
-	lowest = ob.toInt64(orders[0].Price)
-	highest = lowest
-	ob.snapshotPrices = ob.snapshotPrices[:0]
-	for _, order := range orders {
-		priceInt := ob.toInt64(order.Price)
-		lowest = min(lowest, priceInt)
-		highest = max(highest, priceInt)
-		if order.Quantity > 0 {
-			ob.snapshotPrices = append(ob.snapshotPrices, priceInt)
+// applySnapshotSide replaces the levels of s from the snapshot's worst price
+// to the touch with the snapshot's non-zero levels. When a price is listed
+// more than once its last non-zero quantity wins.
+func (ob *OrderBook) applySnapshotSide(s *side, orders []Order, key func(float64) int64) {
+	if len(orders) == 0 {
+		return
+	}
+	from := key(orders[0].Price)
+	buf := ob.snapBuf[:0]
+	for _, o := range orders {
+		k := key(o.Price)
+		from = min(from, k)
+		if o.Quantity > 0 {
+			buf = append(buf, level{key: k, quantity: o.Quantity})
 		}
 	}
-	slices.Sort(ob.snapshotPrices)
-	return lowest, highest
-}
-
-// inSnapshot reports whether priceInt is a non-zero level of the snapshot
-// side loaded by loadSnapshotPrices.
-func (ob *OrderBook) inSnapshot(priceInt int64) bool {
-	_, found := slices.BinarySearch(ob.snapshotPrices, priceInt)
-	return found
+	slices.SortStableFunc(buf, func(a, b level) int { return cmp.Compare(a.key, b.key) })
+	// Keep the last of each run of equal keys.
+	n := 0
+	for i := range buf {
+		if i+1 < len(buf) && buf[i+1].key == buf[i].key {
+			continue
+		}
+		buf[n] = buf[i]
+		n++
+	}
+	buf = buf[:n]
+	s.replaceFrom(from, buf)
+	ob.snapBuf = buf
 }
 
 // UpdateDelta applies incremental level updates. It returns
 // ErrPriceNotRepresentable (wrapped) and leaves the book unchanged when a
-// price is finer than the book's scale or price*10^decimals reaches 2^53.
+// price is finer than the book's scale or price*10^decimals reaches 2^53,
+// and ErrInvalidQuantity (wrapped) when a quantity is negative, NaN or
+// ±Inf. A bad price is reported before a bad quantity.
 func (ob *OrderBook) UpdateDelta(asks, bids []Order) error {
 	ob.mu.Lock()
 	defer ob.mu.Unlock()
 
-	if err := ob.checkPrices(asks, bids); err != nil {
+	if err := ob.checkOrders(asks, bids); err != nil {
 		return err
 	}
 
-	for _, order := range bids {
-		ob.updateBid(order.Price, order.Quantity)
+	for _, o := range bids {
+		ob.updateSide(&ob.bids, ob.bidKey(o.Price), o.Quantity)
+	}
+	for _, o := range asks {
+		ob.updateSide(&ob.asks, ob.askKey(o.Price), o.Quantity)
 	}
 
-	for _, order := range asks {
-		ob.updateAsk(order.Price, order.Quantity)
-	}
-
-	ob.rebuildHeads()
-	ob.trimToMaxDepth()
-	// ob.validateAndPanic(asks, bids)
+	ob.bids.trim(ob.maxDepth)
+	ob.asks.trim(ob.maxDepth)
 	atomic.AddUint64(&ob.version, 1)
 	return nil
 }
+
+func (ob *OrderBook) updateSide(s *side, key int64, quantity float64) {
+	if quantity == 0 {
+		s.remove(key)
+	} else {
+		s.set(key, quantity)
+	}
+}
+
+func (ob *OrderBook) removeBid(price float64) { ob.bids.remove(ob.bidKey(price)) }
+func (ob *OrderBook) removeAsk(price float64) { ob.asks.remove(ob.askKey(price)) }
+
+// findBid and findAsk look a level up by its price in the book's integer units.
+func (ob *OrderBook) findBid(priceInt int64) *level { return ob.bids.find(priceInt) }
+func (ob *OrderBook) findAsk(priceInt int64) *level { return ob.asks.find(-priceInt) }
 
 func (ob *OrderBook) GetBestBid() (price float64, quantity float64, ok bool) {
 	ob.mu.RLock()
 	defer ob.mu.RUnlock()
 
-	if ob.bidHead == nil {
+	b := ob.bids.best()
+	if b == nil {
 		return 0, 0, false
 	}
-	return ob.toFloat64(ob.bidHead.price), ob.bidHead.quantity, true
+	return ob.toFloat64(b.key), b.quantity, true
 }
 
 func (ob *OrderBook) GetBestAsk() (price float64, quantity float64, ok bool) {
 	ob.mu.RLock()
 	defer ob.mu.RUnlock()
 
-	if ob.askHead == nil {
+	a := ob.asks.best()
+	if a == nil {
 		return 0, 0, false
 	}
-	return ob.toFloat64(ob.askHead.price), ob.askHead.quantity, true
+	return ob.toFloat64(-a.key), a.quantity, true
 }
 
+// GetDepth returns up to levels levels of each side, best price first.
 func (ob *OrderBook) GetDepth(levels int) (asks, bids []Order) {
+	if levels <= 0 {
+		// v0.1.1 returned empty slices for 0 and panicked on a negative
+		// depth; the current book returns empty slices for both.
+		return []Order{}, []Order{}
+	}
 	ob.mu.RLock()
 	defer ob.mu.RUnlock()
-	return ob.getDepthInternal(levels)
-}
 
-// getDepthInternal is the internal version of GetDepth without locking
-// Used when we already hold the lock (e.g., during validation)
-func (ob *OrderBook) getDepthInternal(levels int) (asks, bids []Order) {
-	bids = make([]Order, 0, levels)
-	asks = make([]Order, 0, levels)
-
-	curr := ob.bidHead
-	for curr != nil && len(bids) < levels {
-		bids = append(bids, Order{Price: ob.toFloat64(curr.price), Quantity: curr.quantity})
-		curr = curr.prev
+	bids = make([]Order, 0, min(levels, ob.bids.len()))
+	asks = make([]Order, 0, min(levels, ob.asks.len()))
+	for i := ob.bids.n - 1; i >= 0 && len(bids) < levels; i-- {
+		l := ob.bids.at(i)
+		bids = append(bids, Order{Price: ob.toFloat64(l.key), Quantity: l.quantity})
 	}
-
-	curr = ob.askHead
-	for curr != nil && len(asks) < levels {
-		asks = append(asks, Order{Price: ob.toFloat64(curr.price), Quantity: curr.quantity})
-		curr = curr.next
+	for i := ob.asks.n - 1; i >= 0 && len(asks) < levels; i-- {
+		l := ob.asks.at(i)
+		asks = append(asks, Order{Price: ob.toFloat64(-l.key), Quantity: l.quantity})
 	}
-
 	return asks, bids
 }
 
@@ -499,598 +513,34 @@ func (ob *OrderBook) GetMid() (mid float64, ok bool) {
 	ob.mu.RLock()
 	defer ob.mu.RUnlock()
 
-	if ob.bidHead == nil || ob.askHead == nil {
+	b, a := ob.bids.best(), ob.asks.best()
+	if b == nil || a == nil {
 		return 0, false
 	}
-	return ob.toFloat64(ob.bidHead.price+ob.askHead.price) / 2, true
+	return ob.toFloat64(b.key-a.key) / 2, true
 }
 
 func (ob *OrderBook) GetSpread() (spread float64, ok bool) {
 	ob.mu.RLock()
 	defer ob.mu.RUnlock()
 
-	if ob.bidHead == nil || ob.askHead == nil {
+	b, a := ob.bids.best(), ob.asks.best()
+	if b == nil || a == nil {
 		return 0, false
 	}
-	return ob.toFloat64(ob.askHead.price - ob.bidHead.price), true
+	return ob.toFloat64(-a.key - b.key), true
 }
 
 func (ob *OrderBook) GetVersion() uint64 {
 	return atomic.LoadUint64(&ob.version)
 }
 
-func (ob *OrderBook) insertBid(price float64, quantity float64) {
-	priceInt := ob.toInt64(price)
-	level := ob.searchOrInsert(ob.bids, priceInt, true)
-	if level != nil {
-		level.quantity = quantity
-	}
-}
-
-func (ob *OrderBook) insertAsk(price float64, quantity float64) {
-	priceInt := ob.toInt64(price)
-	level := ob.searchOrInsert(ob.asks, priceInt, false)
-	if level != nil {
-		level.quantity = quantity
-	}
-}
-
-func (ob *OrderBook) updateBid(price float64, quantity float64) {
-	if quantity == 0 {
-		ob.removeBid(price)
-	} else {
-		priceInt := ob.toInt64(price)
-		level := ob.findBid(priceInt)
-		if level != nil {
-			level.quantity = quantity
-		} else {
-			ob.insertBid(price, quantity)
-		}
-	}
-}
-
-func (ob *OrderBook) updateAsk(price float64, quantity float64) {
-	if quantity == 0 {
-		ob.removeAsk(price)
-	} else {
-		priceInt := ob.toInt64(price)
-		level := ob.findAsk(priceInt)
-		if level != nil {
-			level.quantity = quantity
-		} else {
-			ob.insertAsk(price, quantity)
-		}
-	}
-}
-
-func (ob *OrderBook) removeBid(price float64) {
-	priceInt := ob.toInt64(price)
-	// Check if the price exists before removing
-	if ob.findBid(priceInt) == nil {
-		return
-	}
-	ob.removeFromTree(ob.bids, priceInt, true)
-	ob.bidHead = ob.findHighestBid(ob.bids)
-	ob.bidTail = ob.findLowestBid(ob.bids)
-	ob.bidDepth--
-	if ob.bidDepth < 0 {
-		ob.bidDepth = 0
-	}
-}
-
-func (ob *OrderBook) removeAsk(price float64) {
-	priceInt := ob.toInt64(price)
-	// Check if the price exists before removing
-	if ob.findAsk(priceInt) == nil {
-		return
-	}
-	ob.removeFromTree(ob.asks, priceInt, false)
-	ob.askHead = ob.findLowestAsk(ob.asks)
-	ob.askTail = ob.findHighestAsk(ob.asks)
-	ob.askDepth--
-	if ob.askDepth < 0 {
-		ob.askDepth = 0
-	}
-}
-
-func (ob *OrderBook) findBid(priceInt int64) *priceLevel {
-	return ob.search(ob.bids, priceInt)
-}
-
-func (ob *OrderBook) findAsk(priceInt int64) *priceLevel {
-	return ob.search(ob.asks, priceInt)
-}
-
-// search ищет priceLevel по цене в B-дереве
-func (ob *OrderBook) search(n *bnode, priceInt int64) *priceLevel {
-	if n == nil {
-		return nil
-	}
-
-	for {
-		idx := ob.findKeyIndex(n.prices, priceInt)
-
-		if idx < len(n.prices) && n.prices[idx] == priceInt {
-			if n.isLeaf {
-				return n.levels[idx]
-			}
-			// Во внутренних узлах ищем в правом поддереве
-			if idx+1 < len(n.children) {
-				n = n.children[idx+1]
-				continue
-			}
-			return nil
-		}
-
-		if n.isLeaf {
-			return nil
-		}
-
-		if idx < len(n.children) {
-			n = n.children[idx]
-		} else {
-			return nil
-		}
-	}
-}
-
-// findKeyIndex находит индекс первого ключа >= price
-func (ob *OrderBook) findKeyIndex(prices []int64, priceInt int64) int {
-	lo, hi := 0, len(prices)
-	for lo < hi {
-		mid := lo + (hi-lo)/2
-		if prices[mid] < priceInt {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	return lo
-}
-
-// searchOrInsert ищет или вставляет priceLevel
-func (ob *OrderBook) searchOrInsert(root *bnode, priceInt int64, isBid bool) *priceLevel {
-	if root == nil {
-		return nil
-	}
-
-	// Если корень переполнен, разделяем его заранее
-	if len(root.prices) >= 2*btreeDegree-1 {
-		newRoot := &bnode{isLeaf: false}
-		newRoot.children = []*bnode{root}
-		root.parent = newRoot
-		ob.splitChild(newRoot, 0)
-		if isBid {
-			ob.bids = newRoot
-		} else {
-			ob.asks = newRoot
-		}
-		root = newRoot
-	}
-
-	return ob.insertNonFull(root, priceInt, isBid)
-}
-
-// insertNonFull вставляет в узел, который гарантированно не полон
-func (ob *OrderBook) insertNonFull(n *bnode, priceInt int64, isBid bool) *priceLevel {
-	for {
-		idx := ob.findKeyIndex(n.prices, priceInt)
-
-		// Если ключ уже существует
-		if idx < len(n.prices) && n.prices[idx] == priceInt {
-			if n.isLeaf {
-				return n.levels[idx]
-			}
-			// Для внутреннего узла, спускаемся в правое поддерево
-			if idx+1 < len(n.children) {
-				n = n.children[idx+1]
-				continue
-			}
-			return nil
-		}
-
-		if n.isLeaf {
-			// Вставляем новый уровень
-			level := &priceLevel{price: priceInt}
-			ob.insertIntoLeafAt(n, idx, priceInt, level)
-			return level
-		}
-
-		// Спускаемся в дочерний узел
-		if idx >= len(n.children) {
-			return nil
-		}
-
-		child := n.children[idx]
-
-		// Если дочерний узел полон, разделяем его
-		if len(child.prices) >= 2*btreeDegree-1 {
-			ob.splitChild(n, idx)
-			// После разделения определяем, в какой узел идти
-			if priceInt > n.prices[idx] {
-				idx++
-			} else if priceInt == n.prices[idx] {
-				// Ключ поднялся из разделения
-				if n.isLeaf {
-					return n.levels[idx]
-				}
-			}
-			if idx >= len(n.children) {
-				return nil
-			}
-			child = n.children[idx]
-		}
-
-		n = child
-	}
-}
-
-// insertIntoLeafAt вставляет уровень в лист на позицию idx
-func (ob *OrderBook) insertIntoLeafAt(n *bnode, idx int, priceInt int64, level *priceLevel) {
-	// Расширяем слайсы
-	n.prices = append(n.prices, 0)
-	copy(n.prices[idx+1:], n.prices[idx:])
-	n.prices[idx] = priceInt
-
-	n.levels = append(n.levels, nil)
-	copy(n.levels[idx+1:], n.levels[idx:])
-	n.levels[idx] = level
-
-	// Связываем с соседями внутри узла
-	if idx > 0 {
-		level.prev = n.levels[idx-1]
-		n.levels[idx-1].next = level
-	}
-	if idx < len(n.levels)-1 {
-		level.next = n.levels[idx+1]
-		n.levels[idx+1].prev = level
-	}
-
-	// Связываем с соседними узлами
-	if idx == 0 && n.prev != nil && len(n.prev.levels) > 0 {
-		prevLevel := n.prev.levels[len(n.prev.levels)-1]
-		level.prev = prevLevel
-		prevLevel.next = level
-	}
-	if idx == len(n.levels)-1 && n.next != nil && len(n.next.levels) > 0 {
-		nextLevel := n.next.levels[0]
-		level.next = nextLevel
-		nextLevel.prev = level
-	}
-}
-
-// splitChild разделяет полный дочерний узел
-func (ob *OrderBook) splitChild(parent *bnode, childIdx int) {
-	fullNode := parent.children[childIdx]
-	mid := btreeDegree - 1
-
-	// Создаём новый узел с правой половиной
-	// Для B+ дерева: в листьях сохраняем все данные, включая separator
-	// Для внутренних узлов: separator переходит в родителя
-	var newPricesLen int
-	var copyStartIdx int
-
-	if fullNode.isLeaf {
-		// B+ tree: keep separator in right child (data stays in leaves)
-		newPricesLen = len(fullNode.prices) - mid
-		copyStartIdx = mid
-	} else {
-		// Regular B-tree: separator goes to parent only
-		newPricesLen = len(fullNode.prices) - mid - 1
-		copyStartIdx = mid + 1
-	}
-
-	newNode := &bnode{
-		isLeaf: fullNode.isLeaf,
-		parent: parent,
-		prices: make([]int64, newPricesLen),
-		prev:   fullNode,
-	}
-
-	copy(newNode.prices, fullNode.prices[copyStartIdx:])
-
-	if fullNode.isLeaf {
-		newNode.levels = make([]*priceLevel, newPricesLen)
-		copy(newNode.levels, fullNode.levels[copyStartIdx:])
-
-		// Обновляем связи между листьями
-		newNode.next = fullNode.next
-		if fullNode.next != nil {
-			fullNode.next.prev = newNode
-		}
-		fullNode.next = newNode
-	} else {
-		newNode.children = make([]*bnode, len(fullNode.children)-mid-1)
-		copy(newNode.children, fullNode.children[mid+1:])
-		// Обновляем родителя для перемещённых детей
-		for _, child := range newNode.children {
-			if child != nil {
-				child.parent = newNode
-			}
-		}
-	}
-
-	// Ключ, который поднимается в родителя
-	midKey := fullNode.prices[mid]
-
-	// Обрезаем полный узел
-	fullNode.prices = fullNode.prices[:mid]
-	if fullNode.isLeaf {
-		fullNode.levels = fullNode.levels[:mid]
-	} else {
-		fullNode.children = fullNode.children[:mid+1]
-	}
-
-	// Вставляем средний ключ в родителя
-	parent.prices = append(parent.prices, 0)
-	copy(parent.prices[childIdx+1:], parent.prices[childIdx:])
-	parent.prices[childIdx] = midKey
-
-	// Вставляем новый узел в родителя
-	parent.children = append(parent.children, nil)
-	copy(parent.children[childIdx+2:], parent.children[childIdx+1:])
-	parent.children[childIdx+1] = newNode
-}
-
-// removeFromTree удаляет элемент из B-дерева
-func (ob *OrderBook) removeFromTree(root *bnode, priceInt int64, isBid bool) {
-	if root == nil || (len(root.prices) == 0 && len(root.children) == 0) {
-		return
-	}
-
-	ob.removeRecursive(root, priceInt, isBid)
-
-	// Если корень пуст, но есть дети, делаем ребёнка новым корнем
-	if len(root.prices) == 0 && len(root.children) > 0 {
-		newRoot := root.children[0]
-		newRoot.parent = nil
-		if isBid {
-			ob.bids = newRoot
-		} else {
-			ob.asks = newRoot
-		}
-	}
-}
-
-func (ob *OrderBook) removeRecursive(n *bnode, priceInt int64, isBid bool) bool {
-	idx := ob.findKeyIndex(n.prices, priceInt)
-
-	if n.isLeaf {
-		if idx < len(n.prices) && n.prices[idx] == priceInt {
-			ob.removeFromLeafAt(n, idx)
-			return true
-		}
-		return false
-	}
-
-	// Внутренний узел
-	// В B+ дереве, если ключ совпадает с separator в внутреннем узле,
-	// продолжаем поиск в правом поддереве, так как данные находятся только в листьях
-	if idx < len(n.prices) && n.prices[idx] == priceInt {
-		// Переходим в правое поддерево где находятся ключи >= separator
-		idx = idx + 1
-	}
-
-	// Ключ в поддереве
-	if idx >= len(n.children) {
-		return false
-	}
-
-	child := n.children[idx]
-
-	// Обеспечиваем, что у ребёнка достаточно ключей
-	if len(child.prices) < btreeDegree {
-		ob.ensureMinKeys(n, idx)
-		// После балансировки нужно пересчитать индекс и проверить, не переместился ли ключ
-		idx = ob.findKeyIndex(n.prices, priceInt)
-
-		// Ключ мог переместиться в текущий узел после балансировки
-		if idx < len(n.prices) && n.prices[idx] == priceInt {
-			return ob.removeFromInternal(n, idx, isBid)
-		}
-
-		if idx >= len(n.children) {
-			idx = len(n.children) - 1
-		}
-		if idx < 0 {
-			return false
-		}
-		child = n.children[idx]
-	}
-
-	return ob.removeRecursive(child, priceInt, isBid)
-}
-
-// removeFromLeafAt удаляет элемент из листа по индексу
-func (ob *OrderBook) removeFromLeafAt(n *bnode, idx int) {
-	level := n.levels[idx]
-
-	// Отвязываем от двусвязного списка
-	if level.prev != nil {
-		level.prev.next = level.next
-	}
-	if level.next != nil {
-		level.next.prev = level.prev
-	}
-
-	// Удаляем из слайсов
-	n.prices = append(n.prices[:idx], n.prices[idx+1:]...)
-	n.levels = append(n.levels[:idx], n.levels[idx+1:]...)
-}
-
-// removeFromInternal удаляет ключ из внутреннего узла
-func (ob *OrderBook) removeFromInternal(n *bnode, idx int, isBid bool) bool {
-	leftChild := n.children[idx]
-	rightChild := n.children[idx+1]
-
-	if len(leftChild.prices) >= btreeDegree {
-		// Находим предшественника
-		pred := ob.findMax(leftChild)
-		n.prices[idx] = pred.price
-		return ob.removeRecursive(leftChild, pred.price, isBid)
-	} else if len(rightChild.prices) >= btreeDegree {
-		// Находим преемника
-		succ := ob.findMin(rightChild)
-		n.prices[idx] = succ.price
-		return ob.removeRecursive(rightChild, succ.price, isBid)
-	} else {
-		// Объединяем детей
-		price := n.prices[idx]
-		ob.mergeChildren(n, idx)
-		return ob.removeRecursive(leftChild, price, isBid)
-	}
-}
-
-// findMin находит минимальный элемент в поддереве
-func (ob *OrderBook) findMin(n *bnode) *priceLevel {
-	for !n.isLeaf {
-		n = n.children[0]
-	}
-	if len(n.levels) == 0 {
-		return nil
-	}
-	return n.levels[0]
-}
-
-// findMax находит максимальный элемент в поддереве
-func (ob *OrderBook) findMax(n *bnode) *priceLevel {
-	for !n.isLeaf {
-		n = n.children[len(n.children)-1]
-	}
-	if len(n.levels) == 0 {
-		return nil
-	}
-	return n.levels[len(n.levels)-1]
-}
-
-// ensureMinKeys гарантирует, что у дочернего узла достаточно ключей
-func (ob *OrderBook) ensureMinKeys(parent *bnode, childIdx int) {
-	// Пробуем занять у левого соседа
-	if childIdx > 0 {
-		leftSibling := parent.children[childIdx-1]
-		if len(leftSibling.prices) >= btreeDegree {
-			ob.borrowFromLeft(parent, childIdx)
-			return
-		}
-	}
-
-	// Пробуем занять у правого соседа
-	if childIdx < len(parent.children)-1 {
-		rightSibling := parent.children[childIdx+1]
-		if len(rightSibling.prices) >= btreeDegree {
-			ob.borrowFromRight(parent, childIdx)
-			return
-		}
-	}
-
-	// Объединяем с соседом
-	if childIdx > 0 {
-		ob.mergeChildren(parent, childIdx-1)
-	} else if childIdx < len(parent.children)-1 {
-		ob.mergeChildren(parent, childIdx)
-	}
-}
-
-func (ob *OrderBook) borrowFromLeft(parent *bnode, childIdx int) {
-	child := parent.children[childIdx]
-	leftSibling := parent.children[childIdx-1]
-
-	if child.isLeaf {
-		lastLevel := leftSibling.levels[len(leftSibling.levels)-1]
-		lastPrice := leftSibling.prices[len(leftSibling.prices)-1]
-
-		child.prices = append([]int64{lastPrice}, child.prices...)
-		child.levels = append([]*priceLevel{lastLevel}, child.levels...)
-
-		leftSibling.prices = leftSibling.prices[:len(leftSibling.prices)-1]
-		leftSibling.levels = leftSibling.levels[:len(leftSibling.levels)-1]
-
-		parent.prices[childIdx-1] = child.prices[0]
-	} else {
-		child.prices = append([]int64{parent.prices[childIdx-1]}, child.prices...)
-
-		lastChild := leftSibling.children[len(leftSibling.children)-1]
-		child.children = append([]*bnode{lastChild}, child.children...)
-		if lastChild != nil {
-			lastChild.parent = child
-		}
-
-		parent.prices[childIdx-1] = leftSibling.prices[len(leftSibling.prices)-1]
-
-		leftSibling.prices = leftSibling.prices[:len(leftSibling.prices)-1]
-		leftSibling.children = leftSibling.children[:len(leftSibling.children)-1]
-	}
-}
-
-func (ob *OrderBook) borrowFromRight(parent *bnode, childIdx int) {
-	child := parent.children[childIdx]
-	rightSibling := parent.children[childIdx+1]
-
-	if child.isLeaf {
-		firstLevel := rightSibling.levels[0]
-		firstPrice := rightSibling.prices[0]
-
-		child.prices = append(child.prices, firstPrice)
-		child.levels = append(child.levels, firstLevel)
-
-		rightSibling.prices = rightSibling.prices[1:]
-		rightSibling.levels = rightSibling.levels[1:]
-
-		parent.prices[childIdx] = rightSibling.prices[0]
-	} else {
-		child.prices = append(child.prices, parent.prices[childIdx])
-
-		firstChild := rightSibling.children[0]
-		child.children = append(child.children, firstChild)
-		if firstChild != nil {
-			firstChild.parent = child
-		}
-
-		parent.prices[childIdx] = rightSibling.prices[0]
-
-		rightSibling.prices = rightSibling.prices[1:]
-		rightSibling.children = rightSibling.children[1:]
-	}
-}
-
-func (ob *OrderBook) mergeChildren(parent *bnode, idx int) {
-	leftChild := parent.children[idx]
-	rightChild := parent.children[idx+1]
-
-	if leftChild.isLeaf {
-		leftChild.prices = append(leftChild.prices, rightChild.prices...)
-		leftChild.levels = append(leftChild.levels, rightChild.levels...)
-		leftChild.next = rightChild.next
-		if rightChild.next != nil {
-			rightChild.next.prev = leftChild
-		}
-	} else {
-		leftChild.prices = append(leftChild.prices, parent.prices[idx])
-		leftChild.prices = append(leftChild.prices, rightChild.prices...)
-		leftChild.children = append(leftChild.children, rightChild.children...)
-		for _, child := range rightChild.children {
-			if child != nil {
-				child.parent = leftChild
-			}
-		}
-	}
-
-	parent.prices = append(parent.prices[:idx], parent.prices[idx+1:]...)
-	parent.children = append(parent.children[:idx+1], parent.children[idx+2:]...)
-}
-
 func (ob *OrderBook) Clear() {
 	ob.mu.Lock()
 	defer ob.mu.Unlock()
 
-	ob.bids = &bnode{isLeaf: true}
-	ob.asks = &bnode{isLeaf: true}
-	ob.bidHead = nil
-	ob.askHead = nil
-	ob.bidTail = nil
-	ob.askTail = nil
-	ob.bidDepth = 0
-	ob.askDepth = 0
+	ob.bids.clear()
+	ob.asks.clear()
 	atomic.AddUint64(&ob.version, 1)
 }
 
@@ -1098,142 +548,5 @@ func (ob *OrderBook) IsEmpty() bool {
 	ob.mu.RLock()
 	defer ob.mu.RUnlock()
 
-	return ob.bidHead == nil && ob.askHead == nil
-}
-
-func hasNonZeroQuantity(orders []Order) bool {
-	for _, order := range orders {
-		if order.Quantity > 0 {
-			return true
-		}
-	}
-	return false
-}
-
-func (ob *OrderBook) dumpTreeStructure(side string, root *bnode) string {
-	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("\n=== %s Tree Structure ===\n", side))
-	if root == nil {
-		sb.WriteString("  (nil)\n")
-		return sb.String()
-	}
-	ob.dumpNode(&sb, root, 0)
-	return sb.String()
-}
-
-func (ob *OrderBook) dumpNode(sb *strings.Builder, n *bnode, depth int) {
-	if n == nil {
-		return
-	}
-
-	indent := strings.Repeat("  ", depth)
-	nodeType := "Internal"
-	if n.isLeaf {
-		nodeType = "Leaf"
-	}
-
-	sb.WriteString(fmt.Sprintf("%s[%s] prices=%d, children=%d\n", indent, nodeType, len(n.prices), len(n.children)))
-	sb.WriteString(fmt.Sprintf("%s  prices: %v\n", indent, n.prices))
-
-	if n.isLeaf && len(n.levels) > 0 {
-		sb.WriteString(fmt.Sprintf("%s  levels: [", indent))
-		for i, level := range n.levels {
-			if i > 0 {
-				sb.WriteString(", ")
-			}
-			if level != nil {
-				sb.WriteString(fmt.Sprintf("%.2f:%.4f", ob.toFloat64(level.price), level.quantity))
-			} else {
-				sb.WriteString("nil")
-			}
-		}
-		sb.WriteString("]\n")
-	}
-
-	if !n.isLeaf {
-		for i, child := range n.children {
-			sb.WriteString(fmt.Sprintf("%s  child[%d]:\n", indent, i))
-			ob.dumpNode(sb, child, depth+2)
-		}
-	}
-}
-
-func (ob *OrderBook) validateAndPanic(asksInput, bidsInput []Order) {
-	hasNonZeroAsks := hasNonZeroQuantity(asksInput)
-	hasNonZeroBids := hasNonZeroQuantity(bidsInput)
-
-	asks, bids := ob.getDepthInternal(1)
-	emptyAsks := len(asks) == 0
-	emptyBids := len(bids) == 0
-
-	hadCollision := false
-	if hasNonZeroAsks && hasNonZeroBids {
-		highestBidInt := int64(-1)
-		lowestAskInt := int64(-1)
-
-		for _, bid := range bidsInput {
-			if bid.Quantity > 0 {
-				bidInt := ob.toInt64(bid.Price)
-				if highestBidInt < 0 || bidInt > highestBidInt {
-					highestBidInt = bidInt
-				}
-			}
-		}
-
-		for _, ask := range asksInput {
-			if ask.Quantity > 0 {
-				askInt := ob.toInt64(ask.Price)
-				if lowestAskInt < 0 || askInt < lowestAskInt {
-					lowestAskInt = askInt
-				}
-			}
-		}
-
-		if highestBidInt >= 0 && lowestAskInt >= 0 && highestBidInt >= lowestAskInt {
-			hadCollision = true
-		}
-	}
-
-	shouldPanic := false
-	var panicMsg strings.Builder
-
-	if emptyAsks && hasNonZeroAsks && !hadCollision {
-		shouldPanic = true
-		panicMsg.WriteString("PANIC: UpdateSnapshot/Delta received non-zero ask quantities but orderbook has no asks after update\n")
-	}
-
-	if emptyBids && hasNonZeroBids && !hadCollision {
-		shouldPanic = true
-		panicMsg.WriteString("PANIC: UpdateSnapshot/Delta received non-zero bid quantities but orderbook has no bids after update\n")
-	}
-
-	if shouldPanic {
-		panicMsg.WriteString("\n=== Input Data ===\n")
-		panicMsg.WriteString(fmt.Sprintf("Asks (%d orders with non-zero: %v):\n", len(asksInput), hasNonZeroAsks))
-		for i, order := range asksInput {
-			panicMsg.WriteString(fmt.Sprintf("  [%d] Price=%.4f, Quantity=%.4f\n", i, order.Price, order.Quantity))
-		}
-		panicMsg.WriteString(fmt.Sprintf("\nBids (%d orders with non-zero: %v):\n", len(bidsInput), hasNonZeroBids))
-		for i, order := range bidsInput {
-			panicMsg.WriteString(fmt.Sprintf("  [%d] Price=%.4f, Quantity=%.4f\n", i, order.Price, order.Quantity))
-		}
-
-		panicMsg.WriteString("\n=== Orderbook State ===\n")
-		panicMsg.WriteString(fmt.Sprintf("BidHead: %v\n", ob.bidHead != nil))
-		if ob.bidHead != nil {
-			panicMsg.WriteString(fmt.Sprintf("  Best Bid: Price=%.4f, Quantity=%.4f\n", ob.toFloat64(ob.bidHead.price), ob.bidHead.quantity))
-		}
-		panicMsg.WriteString(fmt.Sprintf("AskHead: %v\n", ob.askHead != nil))
-		if ob.askHead != nil {
-			panicMsg.WriteString(fmt.Sprintf("  Best Ask: Price=%.4f, Quantity=%.4f\n", ob.toFloat64(ob.askHead.price), ob.askHead.quantity))
-		}
-
-		asks, bids := ob.getDepthInternal(10)
-		panicMsg.WriteString(fmt.Sprintf("\nActual depth check: %d asks, %d bids found\n", len(asks), len(bids)))
-
-		panicMsg.WriteString(ob.dumpTreeStructure("BIDS", ob.bids))
-		panicMsg.WriteString(ob.dumpTreeStructure("ASKS", ob.asks))
-
-		panic(panicMsg.String())
-	}
+	return ob.bids.len() == 0 && ob.asks.len() == 0
 }

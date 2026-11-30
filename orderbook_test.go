@@ -3,6 +3,7 @@ package orderbook
 import (
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"strconv"
 	"sync"
@@ -980,7 +981,7 @@ func TestManualSplitCount(t *testing.T) {
 
 	ob.UpdateSnapshot(asks, bids)
 
-	count := ob.countLevels(ob.asks)
+	count := ob.asks.len()
 	t.Logf("Inserted 64 asks, counted %d in tree", count)
 
 	if count != 64 {
@@ -1348,6 +1349,81 @@ func TestDefaultScaleTypicalPrices(t *testing.T) {
 	for i, want := range wantBids {
 		if bids[i].Price != want {
 			t.Errorf("bid %d = %.17g, want %.17g", i, bids[i].Price, want)
+		}
+	}
+}
+
+// TestCrossedSnapshotKeepsLevelsWithinDepth covers a snapshot whose bids cross
+// its asks: the crossing bids are removed, and the depth limit must then count
+// only the levels that remain.
+func TestCrossedSnapshotKeepsLevelsWithinDepth(t *testing.T) {
+	ob := NewOrderBook(3)
+	asks := []Order{{Price: 103, Quantity: 1}, {Price: 104, Quantity: 1}, {Price: 105, Quantity: 1}}
+	bids := []Order{{Price: 105, Quantity: 1}, {Price: 104, Quantity: 1}, {Price: 103, Quantity: 1}, {Price: 102, Quantity: 1}, {Price: 101, Quantity: 1}}
+	if err := ob.UpdateSnapshot(asks, bids); err != nil {
+		t.Fatalf("UpdateSnapshot: %v", err)
+	}
+
+	gotAsks, gotBids := ob.GetDepth(10)
+	if len(gotBids) != 2 || gotBids[0].Price != 102 || gotBids[1].Price != 101 {
+		t.Fatalf("bids = %v, want 102 and 101", gotBids)
+	}
+	if len(gotAsks) != 3 || gotAsks[0].Price != 103 {
+		t.Fatalf("asks = %v, want 103, 104, 105", gotAsks)
+	}
+	if ob.bids.len() != 2 || ob.asks.len() != 3 {
+		t.Fatalf("side lengths %d/%d, want 2/3", ob.bids.len(), ob.asks.len())
+	}
+}
+
+// BenchmarkUpdateDeltaBookSize updates one level of books of growing size;
+// inserts and removals near the touch move few levels, whatever the book size.
+func BenchmarkUpdateDeltaBookSize(b *testing.B) {
+	for _, n := range []int{50, 500, 5000, 50000} {
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			ob := NewOrderBook(0)
+			asks := make([]Order, n)
+			for i := range asks {
+				asks[i] = Order{Price: float64(1000 + i), Quantity: 1}
+			}
+			ob.UpdateSnapshot(asks, nil)
+			delta := []Order{{Price: float64(1000 + n/2)}}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				delta[0].Quantity = float64(i%7 + 1)
+				ob.UpdateDelta(delta, nil)
+			}
+		})
+	}
+}
+
+func TestInvalidQuantityIsRefused(t *testing.T) {
+	for _, q := range []float64{-1, math.NaN(), math.Inf(1)} {
+		ob := NewOrderBook(10)
+		if err := ob.UpdateSnapshot([]Order{{Price: 101, Quantity: 1}}, []Order{{Price: 100, Quantity: 1}}); err != nil {
+			t.Fatalf("UpdateSnapshot: %v", err)
+		}
+		v := ob.GetVersion()
+		if err := ob.UpdateDelta([]Order{{Price: 102, Quantity: 1}}, []Order{{Price: 99, Quantity: q}}); !errors.Is(err, ErrInvalidQuantity) {
+			t.Errorf("UpdateDelta with quantity %v: err = %v, want ErrInvalidQuantity", q, err)
+		}
+		if err := ob.UpdateSnapshot(nil, []Order{{Price: 99, Quantity: q}}); !errors.Is(err, ErrInvalidQuantity) {
+			t.Errorf("UpdateSnapshot with quantity %v: err = %v, want ErrInvalidQuantity", q, err)
+		}
+		asks, bids := ob.GetDepth(10)
+		if len(asks) != 1 || len(bids) != 1 || ob.GetVersion() != v {
+			t.Errorf("quantity %v changed the book: asks=%v bids=%v", q, asks, bids)
+		}
+	}
+}
+
+func TestGetDepthNonPositive(t *testing.T) {
+	ob := NewOrderBook(10)
+	ob.UpdateSnapshot([]Order{{Price: 101, Quantity: 1}}, []Order{{Price: 100, Quantity: 1}})
+	for _, n := range []int{0, -1} {
+		if asks, bids := ob.GetDepth(n); len(asks) != 0 || len(bids) != 0 {
+			t.Errorf("GetDepth(%d) = %v, %v, want nothing", n, asks, bids)
 		}
 	}
 }
